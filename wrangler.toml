@@ -1,0 +1,11 @@
+# Konfigurasi Cloudflare Worker (dibaca saat deploy dari GitHub)
+name = "nafa-agent"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Sambungan ke database D1.
+# Ganti database_id dengan ID database D1 milikmu (lihat di dashboard Cloudflare).
+[[d1_databases]]
+binding = "DB"
+database_name = "nafa-agent-db"
+database_id = "GANTI_DENGAN_ID_DATABASE_D1"

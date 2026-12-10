@@ -26,6 +26,9 @@ const HALAMAN = `<!doctype html>
   header h1 { margin: 0; font-size: 20px; }
   header p { margin: 2px 0 0; font-size: 13px; opacity: .75; }
   main { max-width: 640px; margin: 0 auto; padding: 12px; }
+  .kerja { width: 100%; background: var(--oranye); color: #fff; border: 0; border-radius: 10px;
+           padding: 14px; font-size: 16px; font-weight: 700; margin-bottom: 12px; }
+  .kerja:disabled { opacity: .6; }
   .tab { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 12px; }
   .tab button { flex: none; border: 1px solid var(--garis); background: var(--kertas);
                 color: var(--navy); padding: 8px 14px; border-radius: 999px; font-size: 14px; }
@@ -59,6 +62,7 @@ const HALAMAN = `<!doctype html>
   <p>Draf konten dari tim AI menunggu keputusanmu</p>
 </header>
 <main>
+  <button class="kerja" id="kerja" onclick="jalankan()">Minta tim bekerja sekarang</button>
   <div class="tab" id="tab"></div>
   <div id="daftar"></div>
 
@@ -99,7 +103,24 @@ const HALAMAN = `<!doctype html>
     var el = document.getElementById('pesan');
     el.textContent = teks;
     el.style.display = 'block';
-    setTimeout(function () { el.style.display = 'none'; }, 2500);
+    setTimeout(function () { el.style.display = 'none'; }, 6000);
+  }
+
+  // Tombol untuk menyuruh tim AI bekerja sekarang (tanpa menunggu jadwal otomatis).
+  async function jalankan() {
+    var b = document.getElementById('kerja');
+    b.disabled = true;
+    b.textContent = 'Tim sedang bekerja... (bisa 1 menit)';
+    try {
+      var r = await api('/api/jalankan', 'POST', {});
+      tampilPesan(r.pesan || 'Selesai');
+    } catch (e) {
+      tampilPesan('Gagal menjalankan tim. Coba lagi sebentar.');
+    }
+    b.disabled = false;
+    b.textContent = 'Minta tim bekerja sekarang';
+    tabAktif = 'menunggu';
+    muat();
   }
 
   // Fungsi bantu untuk memanggil API di Worker ini.
@@ -240,8 +261,220 @@ function json(data, status) {
 
 const STATUS_BOLEH = ['menunggu', 'revisi', 'disetujui', 'ditolak'];
 
+// =====================================================
+// KARYAWAN AI (Langkah 2)
+// Dua peran: "Riset ide" (Sari) dan "Penulis" (Raka).
+// Mereka memanggil AI lewat API yang kompatibel dengan OpenAI.
+// Alamat API dan daftar model bisa diganti lewat Variable di Cloudflare:
+//   BASE_URL  (default: OpenRouter)
+//   MODELS    (daftar model dipisah koma, dicoba berurutan)
+// =====================================================
+
+// EDIT BAGIAN INI kalau info usahamu berubah. Ini yang dibaca AI sebagai bahan.
+const PROFIL_USAHA = `
+Nama usaha: Nafa Digital (nafadigitalstore.web.id).
+Jual: produk digital siap pakai untuk pelaku UMKM dan kreator, sekitar 50 produk, harga mulai Rp25 ribu.
+Ada artikel/panduan di website, termasuk tema persiapan Ramadhan untuk toko online.
+Audiens: pemilik toko online kecil, UMKM, kreator pemula di Indonesia.
+Tujuan konten: memberi tips yang berguna, lalu mengajak orang melihat produk di nafadigitalstore.web.id.
+`;
+
+const ATURAN_TULIS = `
+Aturan wajib:
+- Bahasa Indonesia santai, jelas, tidak lebay.
+- Jangan mengarang testimoni, angka penjualan, diskon, atau nama produk yang tidak ada di profil.
+- Jangan menjanjikan hasil atau penghasilan tertentu.
+- Satu ajakan di akhir: lihat produk di nafadigitalstore.web.id.
+- Threads: maksimal 450 karakter. Instagram: caption pendek + 3 sampai 5 hashtag. TikTok: naskah video singkat maksimal 100 kata.
+`;
+
+// Model gratis yang dicoba berurutan. Daftar model gratis sering berganti,
+// jadi kalau semua gagal, kode akan mencari model ':free' lain secara otomatis.
+const MODEL_BAWAAN = [
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'baidu/ernie-5.5-flash-preview:free'
+];
+
+const HARI = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+const BULAN = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const PLATFORM_BOLEH = ['Threads', 'Instagram', 'TikTok'];
+
+// Jadwal otomatis: mulai besok, jam 19:00 / 12:00 / 19:00 (WIB).
+function jadwalKe(urutan) {
+  const d = new Date(Date.now() + 7 * 3600 * 1000 + (urutan + 1) * 86400 * 1000);
+  const jam = ['19:00', '12:00', '19:00'][urutan % 3];
+  return HARI[d.getUTCDay()] + ' ' + d.getUTCDate() + ' ' + BULAN[d.getUTCMonth()] + ' ' + jam;
+}
+
+// Satu kali panggilan ke satu model.
+async function cobaModel(env, base, model, pesan) {
+  const res = await fetch(base + '/chat/completions', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'authorization': 'Bearer ' + env.OPENROUTER_API_KEY,
+      'HTTP-Referer': 'https://nafadigitalstore.web.id',
+      'X-Title': 'NAFA Agent'
+    },
+    body: JSON.stringify({ model: model, messages: pesan, temperature: 0.8, max_tokens: 1800 })
+  });
+  if (!res.ok) {
+    const t = await res.text();
+    throw new Error(model + ' -> HTTP ' + res.status + ' ' + t.slice(0, 120));
+  }
+  const data = await res.json();
+  const teks = data && data.choices && data.choices[0] && data.choices[0].message
+    ? data.choices[0].message.content : '';
+  if (!teks || !String(teks).trim()) throw new Error(model + ' -> jawaban kosong');
+  // Buang blok <think>...</think> kalau modelnya menulis proses berpikir.
+  return String(teks).replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+}
+
+// Mencoba beberapa model berurutan sampai ada yang berhasil.
+async function panggilAI(env, pesan, validasi) {
+  if (!env.OPENROUTER_API_KEY) throw new Error('Secret OPENROUTER_API_KEY belum dipasang');
+  const base = (env.BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+  const daftar = (env.MODELS ? env.MODELS.split(',') : MODEL_BAWAAN)
+    .map(function (s) { return s.trim(); }).filter(Boolean);
+  const galat = [];
+  let sudahCari = false;
+
+  for (let i = 0; i < daftar.length && i < 6; i++) {
+    try {
+      const teks = await cobaModel(env, base, daftar[i], pesan);
+      return validasi ? validasi(teks) : teks;
+    } catch (e) {
+      galat.push(String(e.message || e).slice(0, 160));
+    }
+    // Kalau semua model di daftar gagal, cari model gratis lain dari katalog.
+    if (i === daftar.length - 1 && !sudahCari) {
+      sudahCari = true;
+      try {
+        const kat = await (await fetch(base + '/models')).json();
+        const tambahan = (kat.data || [])
+          .map(function (m) { return m.id; })
+          .filter(function (id) {
+            return id && id.endsWith(':free') && !daftar.includes(id) && !/vl|vision|embed|image/i.test(id);
+          })
+          .slice(0, 3);
+        tambahan.forEach(function (id) { daftar.push(id); });
+      } catch (e) { /* abaikan, lanjut ke hasil galat */ }
+    }
+  }
+  throw new Error('Semua model gagal. ' + galat.join(' | '));
+}
+
+// Mengambil array JSON dari jawaban AI (kadang dibungkus teks lain).
+function ambilArray(teks) {
+  const a = teks.indexOf('[');
+  const b = teks.lastIndexOf(']');
+  if (a === -1 || b === -1) throw new Error('jawaban bukan JSON');
+  const arr = JSON.parse(teks.slice(a, b + 1));
+  if (!Array.isArray(arr) || arr.length === 0) throw new Error('JSON kosong');
+  return arr;
+}
+
+// ---- Karyawan 1: Sari, Riset ide ----
+async function risetIde(env, judulLama) {
+  const pesan = [
+    { role: 'system', content: 'Kamu Sari, periset ide konten media sosial. ' + PROFIL_USAHA },
+    { role: 'user', content:
+      'Buat 3 ide konten baru untuk minggu ini. Hindari tema yang mirip dengan judul lama ini:\n' +
+      (judulLama.length ? judulLama.join('\n') : '(belum ada)') + '\n\n' +
+      'Platform yang boleh dipilih: Threads, Instagram, TikTok. Campur platformnya.\n' +
+      'Balas HANYA dengan array JSON tanpa teks lain, format:\n' +
+      '[{"platform":"Threads","topik":"...","sudut":"satu kalimat sudut pandang"}]' }
+  ];
+  return panggilAI(env, pesan, ambilArray);
+}
+
+// ---- Karyawan 2: Raka, Penulis ----
+async function tulisDraf(env, ide) {
+  const pesan = [
+    { role: 'system', content: 'Kamu Raka, penulis konten media sosial. ' + PROFIL_USAHA + ATURAN_TULIS },
+    { role: 'user', content:
+      'Tulis satu draf untuk setiap ide berikut:\n' + JSON.stringify(ide) + '\n\n' +
+      'Balas HANYA dengan array JSON tanpa teks lain, urutannya sama, format:\n' +
+      '[{"platform":"Threads","judul":"judul singkat untuk admin","isi":"isi lengkap siap posting"}]' }
+  ];
+  return panggilAI(env, pesan, ambilArray);
+}
+
+// ---- Raka menulis ulang draf sesuai catatan revisi ----
+async function revisiDraf(env, draf) {
+  const pesan = [
+    { role: 'system', content: 'Kamu Raka, penulis konten media sosial. ' + PROFIL_USAHA + ATURAN_TULIS },
+    { role: 'user', content:
+      'Tulis ulang draf ' + draf.platform + ' ini sesuai catatan dari bos.\n\n' +
+      'DRAF LAMA:\n' + draf.isi + '\n\nCATATAN BOS:\n' + draf.catatan + '\n\n' +
+      'Balas HANYA dengan teks draf barunya, tanpa pembuka atau penjelasan.' }
+  ];
+  return panggilAI(env, pesan, function (t) { return t.replace(/^```\w*\n?|```$/g, '').trim(); });
+}
+
+// ---- Alur kerja tim: dipanggil oleh jadwal otomatis atau tombol ----
+async function jalankanTim(env) {
+  const h = { revisi: 0, baru: 0, galat: [], dilewati: false };
+
+  // 1) Draf yang minta revisi ditulis ulang lebih dulu (maksimal 3 per putaran).
+  const rev = await env.DB
+    .prepare("SELECT * FROM drafts WHERE status = 'revisi' AND catatan != '' ORDER BY id LIMIT 3")
+    .all();
+  for (const d of rev.results) {
+    try {
+      const isiBaru = await revisiDraf(env, d);
+      await env.DB
+        .prepare("UPDATE drafts SET isi = ?, status = 'menunggu', catatan = ?, diubah = datetime('now') WHERE id = ?")
+        .bind(isiBaru, 'Sudah direvisi sesuai: ' + d.catatan, d.id)
+        .run();
+      h.revisi++;
+    } catch (e) {
+      h.galat.push('Revisi #' + d.id + ': ' + String(e.message || e).slice(0, 200));
+    }
+  }
+
+  // 2) Buat draf baru, tapi hanya kalau antrean belum menumpuk.
+  const antre = await env.DB.prepare("SELECT COUNT(*) AS n FROM drafts WHERE status = 'menunggu'").first();
+  if (antre && antre.n >= 6) {
+    h.dilewati = true;
+  } else {
+    try {
+      const lama = await env.DB.prepare('SELECT judul FROM drafts ORDER BY id DESC LIMIT 20').all();
+      const ide = await risetIde(env, lama.results.map(function (r) { return r.judul; }));
+      const draf = await tulisDraf(env, ide.slice(0, 3));
+      for (let i = 0; i < draf.length && i < 3; i++) {
+        const x = draf[i] || {};
+        if (!x.isi) continue;
+        const platform = PLATFORM_BOLEH.includes(x.platform) ? x.platform : 'Threads';
+        await env.DB
+          .prepare('INSERT INTO drafts (platform, judul, isi, jadwal) VALUES (?, ?, ?, ?)')
+          .bind(platform, String(x.judul || 'Tanpa judul').slice(0, 120), String(x.isi), jadwalKe(i))
+          .run();
+        h.baru++;
+      }
+    } catch (e) {
+      h.galat.push('Draf baru: ' + String(e.message || e).slice(0, 300));
+    }
+  }
+  return h;
+}
+
+function ringkas(h) {
+  let t = h.baru + ' draf baru, ' + h.revisi + ' revisi selesai.';
+  if (h.dilewati) t += ' Draf baru dilewati karena antrean menunggu sudah 6 atau lebih.';
+  if (h.galat.length) t += ' Ada masalah: ' + h.galat[0];
+  return t;
+}
+
 // ---------- Pintu masuk Worker ----------
 export default {
+  // Dijalankan otomatis oleh jadwal Cron (lihat wrangler.toml)
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      jalankanTim(env).then(function (h) { console.log(ringkas(h)); })
+    );
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -277,6 +510,12 @@ export default {
           .bind(b.platform || 'Threads', b.judul || '', b.isi || '', b.jadwal || '')
           .run();
         return json({ ok: true });
+      }
+
+      // Menyuruh tim AI bekerja sekarang (tombol di halaman)
+      if (request.method === 'POST' && path === '/api/jalankan') {
+        const h = await jalankanTim(env);
+        return json({ pesan: ringkas(h), detail: h });
       }
 
       // Ubah status draf: /api/drafts/12

@@ -8,4 +8,4 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "nafa-agent-db"
-database_id = "GANTI_DENGAN_ID_DATABASE_D1"
+database_id = "ca052271-d003-4176-ad0d-93adc88983b1"

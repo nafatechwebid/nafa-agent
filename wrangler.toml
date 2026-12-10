@@ -13,3 +13,4 @@ database_id = "ca052271-d003-4176-ad0d-93adc88983b1"
 # Jadwal otomatis: tiap hari 01:00 UTC = 08:00 WIB
 [triggers]
 crons = ["0 1 * * *"]
+
